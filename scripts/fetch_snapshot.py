@@ -358,29 +358,48 @@ def http_get_json(url, counter, timeout=20, retries=3):
     raise RuntimeError("http_get_json: 재시도 소진")
 
 
+def page_total(page):
+    """Return a nonnegative declared total or None for a malformed page."""
+    if not isinstance(page, dict) or not isinstance(page.get("data"), list):
+        return None
+    raw = page.get("totalCount")
+    if type(raw) is int:
+        return raw if raw >= 0 else None
+    if isinstance(raw, str) and re.fullmatch(r"[0-9]{1,18}", raw.strip()):
+        return int(raw)
+    return None
+
+
 def fetch_all_pages(endpoint, key, counter, per_page=PER_PAGE, allow_refetch=True):
     """전 페이지 순회. 성공 시 (pages, None, status), 오류 시 (None, error_body, status).
     totalCount 가 도중에 바뀌면 1회 재수집한다(PLAN §5.2)."""
     pages = []
     page = 1
     total_count = None
+    received_so_far = 0
     status = None
     while True:
         url = build_url(endpoint, key, page, per_page)
         data, status = http_get_json(url, counter)
+        if not isinstance(data, dict):
+            return None, {"msg": "INVALID_PAGE"}, status
         code = data.get("code")
-        if status != 200 or (code is not None and code < 0):
+        if status != 200 or (code is not None and str(code).startswith("-")):
             return None, data, status
         pages.append(data)
-        this_total = data.get("totalCount", 0)
+        this_total = page_total(data)
+        if this_total is None:
+            return None, {"msg": "INVALID_PAGE"}, status
         if total_count is None:
             total_count = this_total
         elif this_total != total_count:
             if allow_refetch:
                 return fetch_all_pages(endpoint, key, counter, per_page, allow_refetch=False)
-            total_count = this_total
-        received_so_far = sum(len(p.get("data", [])) for p in pages)
-        if received_so_far >= total_count or not data.get("data"):
+            return None, {"msg": "TOTAL_CHANGED"}, status
+        received_so_far += len(data["data"])
+        if received_so_far > total_count or (not data["data"] and received_so_far < total_count):
+            return None, {"msg": "COUNT_MISMATCH"}, status
+        if received_so_far == total_count:
             break
         page += 1
     return pages, None, status
@@ -394,6 +413,40 @@ def pages_to_records(pages):
     records = []
     for p in pages or []:
         records.extend(p.get("data", []))
+    return records
+
+
+DETAIL_FIELDS = ("구비서류", "온라인신청사이트URL", "공무원확인구비서류", "본인확인필요구비서류")
+
+
+def auxiliary_records(name, pages):
+    """Validate each endpoint against its own total before joining or publishing."""
+    if not isinstance(pages, list) or not pages:
+        raise ValueError("MISSING_PAGES")
+    total = page_total(pages[0])
+    if total is None:
+        raise ValueError("INVALID_PAGE")
+    records = []
+    ids = set()
+    for page in pages:
+        if page_total(page) != total:
+            raise ValueError("INVALID_PAGE")
+        rows = page["data"]
+        if not rows and (total or len(pages) != 1):
+            raise ValueError("EMPTY_PAGE")
+        for row in rows:
+            sid = row.get("서비스ID") if isinstance(row, dict) else None
+            if not isinstance(sid, str) or not sid.strip() or sid in ids:
+                raise ValueError("INVALID_SERVICE_ID")
+            if name == "serviceDetail":
+                if not all(field in row for field in DETAIL_FIELDS):
+                    raise ValueError("MISSING_DETAIL_FIELD")
+            elif not any(re.fullmatch(r"JA[0-9]{4}", field) for field in row):
+                raise ValueError("MISSING_CONDITION_FIELD")
+            ids.add(sid)
+            records.append(row)
+    if len(records) != total:
+        raise ValueError("COUNT_MISMATCH")
     return records
 
 
@@ -486,8 +539,12 @@ def run(from_fixture=None):
         print("snapshot.json 은 갱신하지 않았다(직전 스냅샷 유지).")
         return 1
 
-    detail_records = pages_to_records(detail_pages)
-    cond_records = pages_to_records(cond_pages)
+    try:
+        detail_records = auxiliary_records("serviceDetail", detail_pages)
+        cond_records = auxiliary_records("supportConditions", cond_pages)
+    except ValueError as error:
+        print(f"FAIL: auxiliary completeness — {error}")
+        return 1
     detail_by_id = build_lookup_by_id(detail_records)
     cond_by_id = build_lookup_by_id(cond_records)
 

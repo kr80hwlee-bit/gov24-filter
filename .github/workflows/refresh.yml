@@ -40,7 +40,7 @@ jobs:
       - name: 배포물 인증키 부재 검사
         env:
           DATA_GO_KR_SERVICE_KEY: ${{ secrets.DATA_GO_KR_SERVICE_KEY }}
-        run: bash scripts/verify_no_key.sh
+        run: bash scripts/verify_no_key.sh --require-env-key
       - name: 테스트
         run: |
           node --test tests/filter.test.mjs
